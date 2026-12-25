@@ -15,8 +15,10 @@ TG_CHAT_ID = str(os.environ["TELEGRAM_CHAT_ID"])
 
 DATA_DIR = Path("/data") if Path("/data").exists() else Path(".")
 KB_FILE = DATA_DIR / "knowledge.txt"
-if not KB_FILE.exists() and Path("knowledge.txt").exists():
-    KB_FILE.write_text(Path("knowledge.txt").read_text(encoding="utf-8"), encoding="utf-8")
+if Path("knowledge.txt").exists():
+    repo_kb = Path("knowledge.txt").read_text(encoding="utf-8")
+    if not KB_FILE.exists() or "renk/adet seçmeye başlıyor" in KB_FILE.read_text(encoding="utf-8"):
+        KB_FILE.write_text(repo_kb, encoding="utf-8")
 
 history: dict[str, list[dict]] = {}
 handoff_until: dict[str, float] = {}
@@ -106,17 +108,26 @@ async def gemini_call(system_text: str, contents: list[dict], json_mode: bool = 
     payload = {"system_instruction": {"parts": [{"text": system_text}]}, "contents": contents}
     if json_mode:
         payload["generationConfig"] = {"responseMimeType": "application/json"}
+    last_err = ""
     async with httpx.AsyncClient(timeout=30) as c:
-        r = await c.post(url, headers={"x-goog-api-key": GEMINI_KEY}, json=payload)
-        if r.status_code >= 400:
-            raise RuntimeError(f"Gemini {r.status_code}: {r.text[:300]}")
-        return r.json()["candidates"][0]["content"]["parts"][0]["text"]
+        for attempt in range(3):
+            r = await c.post(url, headers={"x-goog-api-key": GEMINI_KEY}, json=payload)
+            if r.status_code < 400:
+                return r.json()["candidates"][0]["content"]["parts"][0]["text"]
+            last_err = f"Gemini {r.status_code}: {r.text[:300]}"
+            if r.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                await asyncio.sleep(2 * (attempt + 1))
+                continue
+            raise RuntimeError(last_err)
+    raise RuntimeError(last_err)
 
 
 async def ask_ai(user_id: str, user_text: str) -> dict:
     sys_prompt = (
         read_kb()
         + '\n\nSADECE geçerli JSON döndür: {"reply":"müşteriye kısa yanıt","needs_human":false,"reason":"kısa sebep"}'
+        + "\nKRİTİK KURAL: Ürün bilgisi, kargo, fiyat, boy, yıkama veya 'istediğimiz rengi seçebiliyor muyuz?' gibi genel bilgi sorularında KESİNLİKLE needs_human=false yap ve asla 'hemen ilgilenip dönüyorum' DEME."
+        + "\nYALNIZCA müşteri açıkça sipariş vermek/IBAN istemek, kesin renk-adet bildirip satın alma başlatmak, toptan almak, mevcut siparişini sormak veya şikayet/pazarlık etmek isterse needs_human=true yap."
         + "\nneeds_human=true ise müşteriye sıcak ve kısa şekilde hemen ilgilenip dönüş yapacağını söyle."
     )
     msgs = history.setdefault(user_id, [])
@@ -141,7 +152,7 @@ async def process_buffered(sender_id: str):
             handoff_until[sender_id] = time.time() + 12 * 3600
             await tg_send(
                 f"MÜŞTERİ SİZİ BEKLİYOR\nID: {sender_id}\nSebep: {res.get('reason')}\n"
-                f"Mesaj: {combined}\n\nBot bu kişide 12 saat sustu. Tekrar açmak için:\n/devam {sender_id}"
+                f"Mesaj: {combined}\n\nBot 12 saat sustu. Tek tıkla tekrar aç:\n/devam_{sender_id}"
             )
     except Exception as e:
         await tg_send(f"Bot hatası: {e}")
@@ -170,18 +181,27 @@ async def tg_poll_loop():
                             "• Normal mesaj yazarak kural/fiyat eğitebilirsin.\n"
                             "• /test [soru] -> Müşteri gibi test et\n"
                             "• /not -> Güncel bilgi notunu gör\n"
-                            "• /devam [ID veya hepsi] -> Susturulmuş sohbeti aç"
+                            "• /devam_hepsi -> Tüm sohbetleri tekrar aç\n"
+                            "• /sifirla -> Bilgi notunu varsayılana döndür"
                         )
                     elif text == "/not":
                         await tg_send(read_kb())
+                    elif text == "/sifirla":
+                        if Path("knowledge.txt").exists():
+                            KB_FILE.write_text(Path("knowledge.txt").read_text(encoding="utf-8"), encoding="utf-8")
+                            await tg_send("Bilgi notu varsayılan sürüme sıfırlandı.")
                     elif text.startswith("/test "):
                         res = await ask_ai("tg_test", text[6:].strip())
                         durum = "SAHİBİNİ ÇAĞIRDI" if res.get("needs_human") else "AI devam"
                         await tg_send(f"Yanıt: {res['reply']}\n\nDurum: {durum} ({res.get('reason','')})")
-                    elif text.startswith("/devam "):
-                        target = text[7:].strip()
-                        handoff_until.clear() if target == "hepsi" else handoff_until.pop(target, None)
-                        await tg_send(f"Yapay zeka tekrar açıldı: {target}")
+                    elif text.startswith("/devam"):
+                        target = text[6:].lstrip(" _").strip()
+                        if not target or target == "hepsi":
+                            handoff_until.clear()
+                            await tg_send("Yapay zeka tüm sohbetlerde tekrar açıldı.")
+                        else:
+                            handoff_until.pop(target, None)
+                            await tg_send(f"Yapay zeka tekrar açıldı: {target}")
                     else:
                         new_kb = await gemini_call(
                             "Sen bir bilgi notu editörüsün. Mevcut notu kullanıcının talimatına göre güncelle, "
@@ -190,8 +210,10 @@ async def tg_poll_loop():
                         )
                         KB_FILE.write_text(new_kb.strip(), encoding="utf-8")
                         await tg_send("Bilgi notu güncellendi. Kontrol için /not yazabilirsin.")
+        except (httpx.TimeoutException, httpx.ReadError, httpx.ConnectError, httpx.RemoteProtocolError):
+            await asyncio.sleep(3)
         except Exception as e:
-            if not isinstance(e, httpx.TimeoutException):
+            if str(e).strip():
                 try:
                     await tg_send(f"Hata: {e}")
                 except Exception:
