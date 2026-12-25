@@ -59,7 +59,7 @@ async def gemini_call(system_text: str, contents: list[dict], json_mode: bool = 
         payload["generationConfig"] = {"responseMimeType": "application/json"}
     async with httpx.AsyncClient(timeout=30) as c:
         r = await c.post(url, headers={"x-goog-api-key": GEMINI_KEY}, json=payload)
-        r.raise_for_status()
+        if r.status_code >= 400: raise RuntimeError(f"Gemini {r.status_code}: {r.text[:300]}")
         return r.json()["candidates"][0]["content"]["parts"][0]["text"]
 
 
@@ -140,7 +140,12 @@ async def tg_poll_loop():
                         )
                         KB_FILE.write_text(new_kb.strip(), encoding="utf-8")
                         await tg_send("Bilgi notu güncellendi. Kontrol için /not yazabilirsin.")
-        except Exception:
+        except Exception as e:
+            if not isinstance(e, httpx.TimeoutException):
+                try:
+                    await tg_send(f"Hata: {e}")
+                except Exception:
+                    pass
             await asyncio.sleep(5)
 
 
