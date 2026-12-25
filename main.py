@@ -3,10 +3,10 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse
 
 GEMINI_KEY = os.environ["GEMINI_API_KEY"]
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 IG_TOKEN = os.environ["IG_ACCESS_TOKEN"]
 IG_ID = os.environ["IG_ACCOUNT_ID"]
 VERIFY_TOKEN = os.environ["META_VERIFY_TOKEN"]
@@ -22,6 +22,41 @@ history: dict[str, list[dict]] = {}
 handoff_until: dict[str, float] = {}
 pending_msgs: dict[str, list[str]] = {}
 debounce_tasks: dict[str, asyncio.Task] = {}
+bot_sent_mids: set[str] = set()
+bot_recent_texts: dict[tuple[str, str], float] = {}
+
+PRIVACY_HTML = """<!DOCTYPE html>
+<html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Gizlilik Politikası - Özgür Güçlüoğlu Tasarımları</title>
+<style>body{font-family:Arial,sans-serif;max-width:760px;margin:40px auto;padding:0 20px;line-height:1.6;color:#222}</style></head>
+<body>
+<h1>Gizlilik Politikası / Privacy Policy</h1>
+<p><strong>Marka / Business:</strong> Özgür Güçlüoğlu Tasarımları (@ozgur.gucluoglu.tasarimlari)</p>
+<h2>Türkçe</h2>
+<p>Bu uygulama, Instagram Direct (DM) üzerinden bize ulaşan müşterilerin ürün, fiyat, kargo ve sipariş süreçleriyle ilgili sorularını yanıtlamak amacıyla kullanılır.</p>
+<ul>
+<li><strong>Toplanan Veriler:</strong> Yalnızca Instagram üzerinden gönderdiğiniz mesaj içerikleri ve Meta tarafından sağlanan teknik kullanıcı kimliği (ID).</li>
+<li><strong>Kullanım Amacı:</strong> Müşteri desteğini sağlamak ve sohbet akışını sürdürmek. Veriler üçüncü taraflara satılmaz veya reklam amacıyla paylaşılmaz.</li>
+<li><strong>Saklama ve Silme:</strong> Konuşma geçmişi yalnızca geçici bellek üzerinde tutulur. Verilerinizin silinmesini istediğinizde Instagram DM üzerinden talep iletebilirsiniz.</li>
+</ul>
+<h2>English</h2>
+<p>This service is used solely to respond to customer inquiries sent via Instagram Direct Messages for Özgür Güçlüoğlu Tasarımları regarding products, pricing, and shipping.</p>
+<ul>
+<li><strong>Data Collected:</strong> Only Instagram Direct Message text and the platform-scoped sender ID provided by Meta.</li>
+<li><strong>Use of Data:</strong> Strictly for customer support replies. We never sell or share user data with third parties for marketing.</li>
+<li><strong>Data Deletion:</strong> Message context is kept temporarily in memory. Users may request deletion anytime via Instagram DM to @ozgur.gucluoglu.tasarimlari.</li>
+</ul>
+</body></html>"""
+
+DELETION_HTML = """<!DOCTYPE html>
+<html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Veri Silme Talimatları - Özgür Güçlüoğlu Tasarımları</title>
+<style>body{font-family:Arial,sans-serif;max-width:760px;margin:40px auto;padding:0 20px;line-height:1.6;color:#222}</style></head>
+<body>
+<h1>Kullanıcı Veri Silme / User Data Deletion</h1>
+<p><strong>TR:</strong> Mesaj verilerinizin silinmesi için Instagram üzerinden <strong>@ozgur.gucluoglu.tasarimlari</strong> hesabına "Veri silme talebi" mesajı göndermeniz yeterlidir. Talebiniz en geç 48 saat içinde işleme alınır.</p>
+<p><strong>EN:</strong> To request deletion of your Instagram messaging data, please send a direct message saying "Data Deletion Request" to <strong>@ozgur.gucluoglu.tasarimlari</strong> on Instagram. Your request will be processed within 48 hours.</p>
+</body></html>"""
 
 
 def read_kb() -> str:
@@ -37,6 +72,11 @@ async def tg_send(text: str):
 
 
 async def ig_send(recipient_id: str, text: str):
+    bot_recent_texts[(recipient_id, text.strip())] = time.time()
+    if len(bot_recent_texts) > 200:
+        now = time.time()
+        for k in [k for k, t in bot_recent_texts.items() if now - t > 120]:
+            bot_recent_texts.pop(k, None)
     url = (
         "https://graph.instagram.com/v21.0/me/messages"
         if IG_TOKEN.startswith("IG")
@@ -50,6 +90,15 @@ async def ig_send(recipient_id: str, text: str):
         )
         if r.status_code >= 400:
             await tg_send(f"IG mesaj hatası ({r.status_code}): {r.text[:300]}")
+            return
+        try:
+            mid = r.json().get("message_id")
+            if mid:
+                bot_sent_mids.add(mid)
+                if len(bot_sent_mids) > 500:
+                    bot_sent_mids.clear()
+        except Exception:
+            pass
 
 
 async def gemini_call(system_text: str, contents: list[dict], json_mode: bool = False) -> str:
@@ -59,7 +108,8 @@ async def gemini_call(system_text: str, contents: list[dict], json_mode: bool = 
         payload["generationConfig"] = {"responseMimeType": "application/json"}
     async with httpx.AsyncClient(timeout=30) as c:
         r = await c.post(url, headers={"x-goog-api-key": GEMINI_KEY}, json=payload)
-        if r.status_code >= 400: raise RuntimeError(f"Gemini {r.status_code}: {r.text[:300]}")
+        if r.status_code >= 400:
+            raise RuntimeError(f"Gemini {r.status_code}: {r.text[:300]}")
         return r.json()["candidates"][0]["content"]["parts"][0]["text"]
 
 
@@ -164,6 +214,16 @@ def health():
     return {"status": "ok"}
 
 
+@app.get("/privacy", response_class=HTMLResponse)
+def privacy_policy():
+    return PRIVACY_HTML
+
+
+@app.get("/data-deletion", response_class=HTMLResponse)
+def data_deletion():
+    return DELETION_HTML
+
+
 @app.get("/webhook/instagram")
 def verify_webhook(request: Request):
     p = request.query_params
@@ -182,7 +242,12 @@ async def receive_webhook(request: Request):
                 continue
             if msg.get("is_echo"):
                 recip = ev.get("recipient", {}).get("id")
-                if recip:
+                mid = msg.get("mid")
+                echo_txt = (msg.get("text") or "").strip()
+                is_bot_echo = (mid and mid in bot_sent_mids) or (
+                    recip and (time.time() - bot_recent_texts.get((recip, echo_txt), 0)) < 60
+                )
+                if not is_bot_echo and recip:
                     handoff_until[recip] = time.time() + 12 * 3600
                 continue
             sender = ev.get("sender", {}).get("id")
