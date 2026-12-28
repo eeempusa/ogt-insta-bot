@@ -13,7 +13,7 @@ VERIFY_TOKEN = os.environ["META_VERIFY_TOKEN"]
 TG_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 TG_CHAT_ID = str(os.environ["TELEGRAM_CHAT_ID"])
 
-KB_VERSION_TAG = "# KB_VERSION: 2"
+KB_VERSION_TAG = "# KB_VERSION: 3"
 DATA_DIR = Path("/data") if Path("/data").exists() else Path(".")
 KB_FILE = DATA_DIR / "knowledge.txt"
 if Path("knowledge.txt").exists():
@@ -174,6 +174,7 @@ async def ask_ai(user_id: str, user_text: str) -> dict:
         + '\n\nSADECE geçerli JSON döndür: '
         + '{"action":"reply|ask_owner|handoff","reply":"müşteriye doğal biz diliyle yanıt","reason":"kısa sebep","owner_question":"sadece action=ask_owner ise işletme sahibine sorulacak net soru"}'
         + "\nKRİTİK HATIRLATMA: Bilgi sorularında, reklam açılışlarında, resim/örnek istemede ve 'tmm/teşekkürler' mesajlarında KESİNLİKLE action='reply' seç."
+        + "\nSATIŞ KURALLARI: 1) Müşteri açıkça fiyat/rakam sormadıkça ilk açılış mesajında ASLA TL rakamı yazma; önce ürünü tanıt, fiyatın yoğunluğa ve içeriğe göre değiştiğini söyle, daha önce kullanıp kullanmadığını ve aklında model olup olmadığını sor. 2) action='reply' olan HER yanıtın sonunu pasif cümleyle değil, sohbeti doğal devam ettiren TEK bir anlamlı soruyla bitir."
         + "\nBilgi notunda cevabı olmayan soruda, anlık stok/tarih kontrolünde veya renk kataloğu görseli istendiğinde action='ask_owner' seç ve müşteriye 'Hemen kontrol edip birkaç dakika içinde size dönüş yapıyoruz.' de."
         + "\nYALNIZCA kesin sipariş/IBAN, toptan (10.000 TL+), eski sipariş takibi/revize veya şikayette action='handoff' seç ve müşteriye açıkça işletme sahibine yönlendirdiğini söyle."
     )
