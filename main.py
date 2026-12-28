@@ -1,4 +1,4 @@
-import asyncio, json, os, re, time
+import asyncio, json, os, random, re, time
 from contextlib import asynccontextmanager
 from pathlib import Path
 import httpx
@@ -13,7 +13,7 @@ VERIFY_TOKEN = os.environ["META_VERIFY_TOKEN"]
 TG_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 TG_CHAT_ID = str(os.environ["TELEGRAM_CHAT_ID"])
 
-KB_VERSION_TAG = "# KB_VERSION: 3"
+KB_VERSION_TAG = "# KB_VERSION: 4"
 DATA_DIR = Path("/data") if Path("/data").exists() else Path(".")
 KB_FILE = DATA_DIR / "knowledge.txt"
 if Path("knowledge.txt").exists():
@@ -138,11 +138,20 @@ async def ig_send(recipient_id: str, text: str):
                 pass
 
 
+async def ig_send_bubbles(recipient_id: str, bubbles: list[str]):
+    clean = [b.strip() for b in bubbles if b and b.strip()]
+    for i, bubble in enumerate(clean):
+        if i > 0:
+            delay = min(3.0, max(1.3, len(bubble) * 0.028)) + random.uniform(0.1, 0.5)
+            await asyncio.sleep(delay)
+        await ig_send(recipient_id, bubble)
+
+
 async def gemini_call(system_text: str, contents: list[dict], json_mode: bool = False) -> str:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
     payload = {"system_instruction": {"parts": [{"text": system_text}]}, "contents": contents}
     if json_mode:
-        payload["generationConfig"] = {"responseMimeType": "application/json", "temperature": 0.4}
+        payload["generationConfig"] = {"responseMimeType": "application/json", "temperature": 0.55}
     last_err = ""
     async with httpx.AsyncClient(timeout=30) as c:
         for attempt in range(3):
@@ -172,11 +181,11 @@ async def ask_ai(user_id: str, user_text: str) -> dict:
     sys_prompt = (
         read_kb()
         + '\n\nSADECE geçerli JSON döndür: '
-        + '{"action":"reply|ask_owner|handoff","reply":"müşteriye doğal biz diliyle yanıt","reason":"kısa sebep","owner_question":"sadece action=ask_owner ise işletme sahibine sorulacak net soru"}'
+        + '{"action":"reply|ask_owner|handoff","replies":["kısa balon 1","kısa balon 2"],"reason":"kısa sebep","owner_question":"sadece action=ask_owner ise işletme sahibine sorulacak net soru"}'
         + "\nKRİTİK HATIRLATMA: Bilgi sorularında, reklam açılışlarında, resim/örnek istemede ve 'tmm/teşekkürler' mesajlarında KESİNLİKLE action='reply' seç."
-        + "\nSATIŞ KURALLARI: 1) Müşteri açıkça fiyat/rakam sormadıkça ilk açılış mesajında ASLA TL rakamı yazma; önce ürünü tanıt, fiyatın yoğunluğa ve içeriğe göre değiştiğini söyle, daha önce kullanıp kullanmadığını ve aklında model olup olmadığını sor. 2) action='reply' olan HER yanıtın sonunu pasif cümleyle değil, sohbeti doğal devam ettiren TEK bir anlamlı soruyla bitir."
-        + "\nBilgi notunda cevabı olmayan soruda, anlık stok/tarih kontrolünde veya renk kataloğu görseli istendiğinde action='ask_owner' seç ve müşteriye 'Hemen kontrol edip birkaç dakika içinde size dönüş yapıyoruz.' de."
-        + "\nYALNIZCA kesin sipariş/IBAN, toptan (10.000 TL+), eski sipariş takibi/revize veya şikayette action='handoff' seç ve müşteriye açıkça işletme sahibine yönlendirdiğini söyle."
+        + "\nBALON VE DOĞALLIK KURALLARI: 1) replies dizisinde 1, 2 veya en fazla 3 kısa mesaj balonu döndür; tek uzun duvar metin yazma. 2) Kemik yapılar dışındaki kısa sorularda 1 kısa cümlelik veya birkaç kelimelik (1-2 balonluk) doğrudan insan gibi cevap ver. 3) Müşteri açıkça fiyat sormadıkça ilk açılışta ASLA TL rakamı yazma. 4) action='reply' olan yanıtların son balonunu sohbeti doğal sürdüren TEK bir anlamlı soruyla bitir. 5) Rakam/link/marka adını bozmadan doğal günlük yazım gevşekliği (bazen sonda nokta koymama, 2. balona küçük harfle başlama, sade günlük dil) kullan."
+        + "\nBilgi notunda cevabı olmayan soruda, anlık stok/tarih kontrolünde veya renk kataloğu görseli istendiğinde action='ask_owner' seç ve tek balon ver: [\"Hemen kontrol edip birkaç dakika içinde size dönüş yapıyoruz\"]."
+        + "\nYALNIZCA kesin sipariş/IBAN, toptan (10.000 TL+), eski sipariş takibi/revize veya şikayette action='handoff' seç ve açıkça işletme sahibine yönlendirdiğini söyle."
     )
     msgs = history.setdefault(user_id, [])
     msgs.append({"role": "user", "parts": [{"text": user_text}]})
@@ -185,13 +194,25 @@ async def ask_ai(user_id: str, user_text: str) -> dict:
     action = data.get("action", "reply")
     if action not in ("reply", "ask_owner", "handoff"):
         action = "reply"
-    reply_txt = (data.get("reply") or "").strip()
-    if not reply_txt:
-        reply_txt = "Hemen kontrol edip birkaç dakika içinde size dönüş yapıyoruz."
+
+    raw_replies = data.get("replies")
+    if isinstance(raw_replies, list):
+        replies = [str(x).strip() for x in raw_replies if str(x).strip()]
+    elif isinstance(raw_replies, str) and raw_replies.strip():
+        replies = [raw_replies.strip()]
+    else:
+        single = (data.get("reply") or "").strip()
+        replies = [single] if single else []
+
+    if not replies:
+        replies = ["Hemen kontrol edip birkaç dakika içinde size dönüş yapıyoruz"]
         action = "ask_owner"
+    replies = replies[:3]
+
     data["action"] = action
-    data["reply"] = reply_txt
-    msgs.append({"role": "model", "parts": [{"text": reply_txt}]})
+    data["replies"] = replies
+    data["reply"] = "\n".join(replies)
+    msgs.append({"role": "model", "parts": [{"text": data["reply"]}]})
     history[user_id] = msgs[-12:]
     return data
 
@@ -270,9 +291,9 @@ async def handle_ticket_reply(tid: int, owner_text: str):
         return
 
     polished = await gemini_call(
-        "Sen Özgür Güçlüoğlu Tasarımları müşteri temsilcisisin. İşletme sahibinin verdiği cevabı bozmadan, "
-        "tüm rakam/link/bilgileri birebir koruyarak doğal, sade, 'biz' diliyle (müşteriye 'siz' diye) "
-        "kısa bir Instagram DM mesajına dönüştür. Süslü yapay ifadeler kullanma, en fazla 0-1 emoji kullan. "
+        "Sen Özgür Güçlüoğlu Tasarımları ekibindesin. İşletme sahibinin verdiği cevabı bozmadan, "
+        "tüm rakam/link/bilgileri birebir koruyarak doğal, sade, günlük konuşma dilinde 'biz' diliyle (müşteriye 'siz' diye) "
+        "kısa bir Instagram DM mesajına dönüştür. Süslü yapay ifadeler kullanma, noktalama kasma, en fazla 0-1 emoji kullan. "
         "SADECE müşteriye gönderilecek mesaj metnini döndür.",
         [{"role": "user", "parts": [{"text": f"Müşteri sorusu: {customer_msg}\nİşletme sahibinin yanıtı: {cmd}"}]}],
     )
@@ -309,7 +330,7 @@ async def process_buffered(sender_id: str):
 
     combined = " ".join(texts).strip()
     if not combined and media:
-        await ig_send(sender_id, "Gönderdiğiniz görseli/sesi hemen inceleyip birkaç dakika içinde size dönüş yapıyoruz.")
+        await ig_send(sender_id, "Gönderdiğiniz görseli/sesi hemen inceleyip birkaç dakika içinde size dönüş yapıyoruz")
         await create_owner_ticket(
             sender_id,
             f"[Müşteri medya gönderdi: {', '.join(media)}]",
@@ -331,7 +352,7 @@ async def process_buffered(sender_id: str):
     try:
         res = await ask_ai(sender_id, ai_input)
         action = res["action"]
-        await ig_send(sender_id, res["reply"])
+        await ig_send_bubbles(sender_id, res["replies"])
         if action == "handoff":
             handoff_until[sender_id] = time.time() + 12 * 3600
             await tg_send(
@@ -369,22 +390,22 @@ async def tg_poll_loop():
 
                     if text == "/start":
                         await tg_send(
-                            "OGT Asistan (v2) aktif.\n"
+                            "OGT Asistan (v4 - Çoklu Balon) aktif.\n"
                             "• Normal mesaj yaz -> Bilgi notunu / kuralları eğit\n"
                             "• Botun sorduğu #sorulara Reply (Yanıtla) yap -> Müşteriye gönder + kalıcı öğren\n"
-                            "• /test [soru] -> Müşteri gibi test et\n"
+                            "• /test [soru] -> Müşteri gibi test et (balonları ayrı gör)\n"
                             "• /test_sifirla -> Test sohbet geçmişini temizle\n"
                             "• /bekleyen -> Cevap bekleyen kararsız soruları gör\n"
                             "• /not -> Güncel bilgi notunu (sistem promptunu) gör\n"
                             "• /devam_hepsi -> Susturulmuş tüm sohbetleri aç\n"
-                            "• /sifirla -> Bilgi notunu v2 varsayılana döndür"
+                            "• /sifirla -> Bilgi notunu v4 varsayılana döndür"
                         )
                     elif text == "/not":
                         await tg_send(read_kb())
                     elif text == "/sifirla":
                         if Path("knowledge.txt").exists():
                             KB_FILE.write_text(Path("knowledge.txt").read_text(encoding="utf-8"), encoding="utf-8")
-                            await tg_send("Bilgi notu v2 varsayılan sürüme sıfırlandı.")
+                            await tg_send("Bilgi notu v4 varsayılan sürüme sıfırlandı.")
                     elif text == "/test_sifirla":
                         history.pop("tg_test", None)
                         await tg_send("Test sohbet geçmişi temizlendi.")
@@ -402,9 +423,12 @@ async def tg_poll_loop():
                             await handle_ticket_reply(int(parts[1].lstrip("#")), parts[2])
                     elif text.startswith("/test "):
                         res = await ask_ai("tg_test", text[6:].strip())
+                        formatted = "\n\n".join(
+                            f"[Balon {i + 1}]\n{b}" for i, b in enumerate(res["replies"])
+                        )
                         extra = f"\nSana soracağı: {res.get('owner_question')}" if res["action"] == "ask_owner" else ""
                         await tg_send(
-                            f"Yanıt:\n{res['reply']}\n\n"
+                            f"{formatted}\n\n"
                             f"Karar: {res['action'].upper()} ({res.get('reason','')}){extra}"
                         )
                     elif text.startswith("/devam"):
