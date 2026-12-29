@@ -21,6 +21,17 @@ if Path("knowledge.txt").exists():
     if not KB_FILE.exists() or KB_VERSION_TAG not in KB_FILE.read_text(encoding="utf-8"):
         KB_FILE.write_text(repo_kb, encoding="utf-8")
 
+ASK_RESPONSE_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "action": {"type": "STRING", "enum": ["reply", "ask_owner", "handoff"]},
+        "replies": {"type": "ARRAY", "items": {"type": "STRING"}},
+        "reason": {"type": "STRING"},
+        "owner_question": {"type": "STRING"},
+    },
+    "required": ["action", "replies", "reason"],
+}
+
 history: dict[str, list[dict]] = {}
 handoff_until: dict[str, float] = {}
 waiting_owner_until: dict[str, float] = {}
@@ -147,34 +158,88 @@ async def ig_send_bubbles(recipient_id: str, bubbles: list[str]):
         await ig_send(recipient_id, bubble)
 
 
-async def gemini_call(system_text: str, contents: list[dict], json_mode: bool = False) -> str:
+async def gemini_call(
+    system_text: str,
+    contents: list[dict],
+    json_mode: bool = False,
+    schema: dict | None = None,
+) -> str:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
-    payload = {"system_instruction": {"parts": [{"text": system_text}]}, "contents": contents}
-    if json_mode:
-        payload["generationConfig"] = {"responseMimeType": "application/json", "temperature": 0.55}
+    use_schema = schema
     last_err = ""
     async with httpx.AsyncClient(timeout=30) as c:
         for attempt in range(3):
+            payload = {"system_instruction": {"parts": [{"text": system_text}]}, "contents": contents}
+            if json_mode:
+                cfg = {"responseMimeType": "application/json", "temperature": 0.5}
+                if use_schema:
+                    cfg["responseSchema"] = use_schema
+                payload["generationConfig"] = cfg
+
             r = await c.post(url, headers={"x-goog-api-key": GEMINI_KEY}, json=payload)
-            if r.status_code < 400:
-                return r.json()["candidates"][0]["content"]["parts"][0]["text"]
-            last_err = f"Gemini {r.status_code}: {r.text[:300]}"
-            if r.status_code in (429, 500, 502, 503, 504) and attempt < 2:
-                await asyncio.sleep(2 * (attempt + 1))
+            if r.status_code == 400 and use_schema:
+                use_schema = None
+                continue
+            if r.status_code >= 400:
+                last_err = f"Gemini {r.status_code}: {r.text[:300]}"
+                if r.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                    await asyncio.sleep(2 * (attempt + 1))
+                    continue
+                raise RuntimeError(last_err)
+
+            try:
+                body = r.json()
+            except Exception:
+                last_err = f"Gemini geçersiz HTTP yanıtı ({r.status_code}): {r.text[:200]}"
+                if attempt < 2:
+                    await asyncio.sleep(1.5 * (attempt + 1))
+                    continue
+                raise RuntimeError(last_err)
+
+            cands = body.get("candidates") or []
+            if not cands:
+                last_err = f"Gemini aday döndürmedi: {str(body)[:250]}"
+                if attempt < 2:
+                    await asyncio.sleep(1.5 * (attempt + 1))
+                    continue
+                raise RuntimeError(last_err)
+
+            cand = cands[0]
+            parts = cand.get("content", {}).get("parts") or []
+            text = "".join(
+                p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought")
+            ).strip()
+            if not text:
+                text = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
+
+            if text:
+                return text
+
+            fr = cand.get("finishReason", "UNKNOWN")
+            last_err = f"Gemini boş metin döndürdü (finishReason={fr})"
+            if attempt < 2:
+                await asyncio.sleep(1.5 * (attempt + 1))
                 continue
             raise RuntimeError(last_err)
     raise RuntimeError(last_err)
 
 
-def parse_json_safe(raw: str) -> dict:
-    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.IGNORECASE)
+def parse_json_safe(raw: str) -> dict | None:
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", (raw or "").strip(), flags=re.IGNORECASE)
+    if not cleaned:
+        return None
     try:
-        return json.loads(cleaned)
+        obj = json.loads(cleaned)
+        return obj if isinstance(obj, dict) else None
     except Exception:
         m = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
         if m:
-            return json.loads(m.group(0))
-        raise
+            try:
+                obj = json.loads(m.group(0))
+                return obj if isinstance(obj, dict) else None
+            except Exception:
+                return None
+        return None
 
 
 async def ask_ai(user_id: str, user_text: str) -> dict:
@@ -188,9 +253,33 @@ async def ask_ai(user_id: str, user_text: str) -> dict:
         + "\nYALNIZCA kesin sipariş/IBAN, toptan (10.000 TL+), eski sipariş takibi/revize veya şikayette action='handoff' seç ve açıkça işletme sahibine yönlendirdiğini söyle."
     )
     msgs = history.setdefault(user_id, [])
-    msgs.append({"role": "user", "parts": [{"text": user_text}]})
-    raw = await gemini_call(sys_prompt, msgs[-10:], json_mode=True)
-    data = parse_json_safe(raw)
+    req_msgs = (msgs + [{"role": "user", "parts": [{"text": user_text}]}])[-10:]
+
+    data = None
+    last_raw = ""
+    for attempt in range(2):
+        last_raw = await gemini_call(
+            sys_prompt,
+            req_msgs,
+            json_mode=True,
+            schema=ASK_RESPONSE_SCHEMA if attempt == 0 else None,
+        )
+        data = parse_json_safe(last_raw)
+        if data is not None:
+            break
+        await asyncio.sleep(1)
+
+    if data is None:
+        fallback_txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", last_raw.strip(), flags=re.IGNORECASE).strip()
+        if fallback_txt and not fallback_txt.startswith("{"):
+            data = {
+                "action": "reply",
+                "replies": [line.strip() for line in fallback_txt.split("\n\n") if line.strip()][:3],
+                "reason": "Model düz metin döndürdü, otomatik kurtarıldı",
+            }
+        else:
+            raise RuntimeError(f"Model geçerli JSON döndürmedi: {last_raw[:200]}")
+
     action = data.get("action", "reply")
     if action not in ("reply", "ask_owner", "handoff"):
         action = "reply"
@@ -212,7 +301,10 @@ async def ask_ai(user_id: str, user_text: str) -> dict:
     data["action"] = action
     data["replies"] = replies
     data["reply"] = "\n".join(replies)
-    msgs.append({"role": "model", "parts": [{"text": data["reply"]}]})
+
+    model_hist = json.dumps({"action": action, "replies": replies}, ensure_ascii=False)
+    msgs.append({"role": "user", "parts": [{"text": user_text}]})
+    msgs.append({"role": "model", "parts": [{"text": model_hist}]})
     history[user_id] = msgs[-12:]
     return data
 
@@ -300,7 +392,7 @@ async def handle_ticket_reply(tid: int, owner_text: str):
     final_reply = polished.strip()
     await ig_send(sender_id, final_reply)
     msgs = history.setdefault(sender_id, [])
-    msgs.append({"role": "model", "parts": [{"text": final_reply}]})
+    msgs.append({"role": "model", "parts": [{"text": json.dumps({"action": "reply", "replies": [final_reply]}, ensure_ascii=False)}]})
     history[sender_id] = msgs[-12:]
     clear_tickets_for_sender(sender_id)
 
@@ -390,7 +482,7 @@ async def tg_poll_loop():
 
                     if text == "/start":
                         await tg_send(
-                            "OGT Asistan (v4 - Çoklu Balon) aktif.\n"
+                            "OGT Asistan (v4.1 - Çoklu Balon + JSON Koruma) aktif.\n"
                             "• Normal mesaj yaz -> Bilgi notunu / kuralları eğit\n"
                             "• Botun sorduğu #sorulara Reply (Yanıtla) yap -> Müşteriye gönder + kalıcı öğren\n"
                             "• /test [soru] -> Müşteri gibi test et (balonları ayrı gör)\n"
