@@ -3,7 +3,9 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 import httpx
 from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, PlainTextResponse
+import store_backend
 
 GEMINI_KEY = os.environ["GEMINI_API_KEY"]
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
@@ -480,17 +482,22 @@ async def tg_poll_loop():
                         await handle_ticket_reply(tg_msg_to_ticket[reply_to_id], text)
                         continue
 
+                    if await store_backend.handle_tg_command(text, tg_send):
+                        continue
+
                     if text == "/start":
                         await tg_send(
-                            "OGT Asistan (v4.1 - Çoklu Balon + JSON Koruma) aktif.\n"
-                            "• Normal mesaj yaz -> Bilgi notunu / kuralları eğit\n"
-                            "• Botun sorduğu #sorulara Reply (Yanıtla) yap -> Müşteriye gönder + kalıcı öğren\n"
-                            "• /test [soru] -> Müşteri gibi test et (balonları ayrı gör)\n"
-                            "• /test_sifirla -> Test sohbet geçmişini temizle\n"
-                            "• /bekleyen -> Cevap bekleyen kararsız soruları gör\n"
-                            "• /not -> Güncel bilgi notunu (sistem promptunu) gör\n"
-                            "• /devam_hepsi -> Susturulmuş tüm sohbetleri aç\n"
-                            "• /sifirla -> Bilgi notunu v4 varsayılana döndür"
+                            "OGT Asistan (v4.2 — IG Bot + Mağaza Sipariş Yönetimi) aktif.\n\n"
+                            "INSTAGRAM BOT:\n"
+                            "• Normal mesaj yaz -> Bilgi notunu eğit\n"
+                            "• /test [soru] · /test_sifirla · /not · /bekleyen · /devam_hepsi\n\n"
+                            "MAĞAZA SİPARİŞ & TAKİP:\n"
+                            "• /siparisler -> Son siparişler\n"
+                            "• /siparis [kod] -> Sipariş & barkod detayı\n"
+                            "• /onayla [kod] -> Ödeme onayı (Aşama 2 + mail)\n"
+                            "• /asama [kod] [1-5] [not] -> Aşama güncelle + mail\n"
+                            "• /kargo [kod] [takip_no] -> Kargo bilgisi + mail\n"
+                            "• /sayac · /sayac_ayarla [onek] [no] · /mailtest [email]"
                         )
                     elif text == "/not":
                         await tg_send(read_kb())
@@ -555,6 +562,23 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan)
+
+cors_origins = [
+    o.strip()
+    for o in os.getenv(
+        "STORE_CORS_ORIGINS",
+        "https://magaza.ogtdesign.com.tr,https://ogtdesign.online,http://localhost:3000,http://127.0.0.1:3000",
+    ).split(",")
+    if o.strip()
+]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=cors_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["*"],
+)
+app.include_router(store_backend.create_store_router(tg_send))
 
 
 @app.get("/")
