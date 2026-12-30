@@ -1,4 +1,4 @@
-import asyncio, datetime, json, os, random, smtplib, sqlite3
+import asyncio, datetime, json, os, random, re, smtplib, sqlite3
 from email.header import Header
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -118,7 +118,7 @@ def mask_name(full_name: str) -> str:
 
 
 def compact_ref(code: str) -> str:
-    return (code or "").strip().replace("-", "").replace("_", "").upper()
+    return re.sub(r"[^a-zA-Z0-9]+", "_", (code or "").strip()).strip("_")
 
 
 def choose_prefix(items: list[dict], requested_prefix: str = "") -> str:
@@ -136,6 +136,19 @@ def choose_prefix(items: list[dict], requested_prefix: str = "") -> str:
     return "ogttoka"
 
 
+def build_hybrid_ref_base(items: list[dict], prefix: str) -> str:
+    primary_sku = ""
+    for it in items:
+        s = re.sub(r"[^a-zA-Z0-9]", "", (it.get("sku") or "").strip())
+        if s.lower().startswith(("ogttoka", "ogtblklk", "ogtkp")):
+            primary_sku = s.lower()
+            break
+    base = primary_sku if primary_sku else f"{prefix}OZEL"
+    if len(items) > 1:
+        base = f"{base}-{len(items)}AD"
+    return base
+
+
 def mail_provider_name() -> str:
     if os.getenv("RESEND_API_KEY", RESEND_API_KEY).strip():
         return "resend"
@@ -148,16 +161,38 @@ def find_order_row(conn: sqlite3.Connection, raw_code: str):
     q = (raw_code or "").strip()
     if not q:
         return None
-    row = conn.execute("SELECT * FROM orders WHERE lower(order_code) = lower(?)", (q,)).fetchone()
+    row = conn.execute(
+        "SELECT * FROM orders WHERE lower(order_code) = lower(?) OR lower(ref_code) = lower(?) LIMIT 1",
+        (q, q),
+    ).fetchone()
     if row:
         return row
-    norm = q.replace("-", "").replace("_", "").lower()
-    row = conn.execute(
-        "SELECT * FROM orders WHERE replace(replace(lower(order_code), '-', ''), '_', '') = ? "
-        "OR replace(replace(lower(ref_code), '-', ''), '_', '') = ? LIMIT 1",
-        (norm, norm),
-    ).fetchone()
-    return row
+    norm = re.sub(r"[^a-z0-9]", "", q.lower())
+    if norm:
+        row = conn.execute(
+            "SELECT * FROM orders "
+            "WHERE replace(replace(replace(replace(lower(order_code), '-', ''), '_', ''), '+', ''), ' ', '') = ? "
+            "OR replace(replace(replace(replace(lower(ref_code), '-', ''), '_', ''), '+', ''), ' ', '') = ? "
+            "LIMIT 1",
+            (norm, norm),
+        ).fetchone()
+        if row:
+            return row
+    if q.isdigit() and len(q) == 4:
+        suffix = f"%-{q}"
+        row = conn.execute(
+            "SELECT * FROM orders WHERE stage = 0 AND (order_code LIKE ? OR ref_code LIKE ?) ORDER BY created_at DESC LIMIT 1",
+            (suffix, suffix),
+        ).fetchone()
+        if row:
+            return row
+        row = conn.execute(
+            "SELECT * FROM orders WHERE order_code LIKE ? OR ref_code LIKE ? ORDER BY created_at DESC LIMIT 1",
+            (suffix, suffix),
+        ).fetchone()
+        if row:
+            return row
+    return None
 
 
 def build_payment_email_html(order: dict, bank: dict) -> tuple[str, str]:
@@ -351,6 +386,7 @@ def db_create_payment_request(payload: dict) -> dict:
         raise ValueError("Ad Soyad ve geçerli bir e-posta adresi zorunludur.")
 
     prefix = choose_prefix(items, payload.get("prefix", ""))
+    base_tag = build_hybrid_ref_base(items, prefix)
     subtotal = int(round(float(payload.get("subtotal") or sum(float(i.get("price", 0)) for i in items))))
     shipping_fee = int(round(float(payload.get("shipping_fee") if payload.get("shipping_fee") is not None else (0 if subtotal >= 3500 else 300))))
     grand_total = int(round(float(payload.get("grand_total") or (subtotal + shipping_fee))))
@@ -362,13 +398,18 @@ def db_create_payment_request(payload: dict) -> dict:
     try:
         conn.execute("BEGIN IMMEDIATE")
         ref_code = ""
-        for _ in range(50):
-            cand = f"REF-{random.randint(1000, 9999)}"
-            if not find_order_row(conn, cand):
+        for _ in range(80):
+            pin = str(random.randint(1000, 9999))
+            cand = f"{base_tag}-{pin}"
+            pin_busy = conn.execute(
+                "SELECT 1 FROM orders WHERE stage = 0 AND (order_code LIKE ? OR ref_code LIKE ?) LIMIT 1",
+                (f"%-{pin}", f"%-{pin}"),
+            ).fetchone()
+            if not pin_busy and not find_order_row(conn, cand):
                 ref_code = cand
                 break
         if not ref_code:
-            ref_code = f"REF-{int(datetime.datetime.utcnow().timestamp()) % 100000}"
+            ref_code = f"{base_tag}-{int(datetime.datetime.utcnow().timestamp()) % 100000}"
 
         conn.execute(
             """
@@ -423,7 +464,7 @@ def db_approve_order(raw_code: str) -> tuple[dict | None, bool, str]:
         old_ref = row["ref_code"] or old_code
         ts = now_iso()
 
-        if int(row["stage"]) == 0 or old_code.upper().startswith("REF"):
+        if int(row["stage"]) == 0:
             prefix = row["prefix"] if row["prefix"] in INITIAL_COUNTERS else "ogttoka"
             c_row = conn.execute("SELECT last_num FROM counters WHERE prefix = ?", (prefix,)).fetchone()
             next_num = (int(c_row["last_num"]) if c_row else INITIAL_COUNTERS.get(prefix, 1)) + 1
@@ -523,7 +564,7 @@ def create_store_router(tg_send_fn) -> APIRouter:
         pending = len(db_list_orders(pending_only=True, limit=100))
         return {
             "status": "ok",
-            "version": "4.3",
+            "version": "4.3.1",
             "mail_provider": mail_provider_name(),
             "bank_configured": bool(bank["iban"]),
             "pending_requests": pending,
@@ -554,6 +595,7 @@ def create_store_router(tg_send_fn) -> APIRouter:
             for it in items
         )
         cmd_ref = compact_ref(order["order_code"])
+        short_pin = order["order_code"].rsplit("-", 1)[-1]
         mail_status = "Talimat Maili OK" if mail_ok else mail_msg
         await tg_send_fn(
             f"YENİ HAVALE/EFT TALEBİ: {order['order_code']} (Ödeme Bekliyor)\n"
@@ -563,7 +605,7 @@ def create_store_router(tg_send_fn) -> APIRouter:
             f"Tutar: {format_tl(order['grand_total'])} (Kargo: {format_tl(order['shipping_fee'])})\n\n"
             f"Ürünler (Barkodlarıyla):\n{item_lines}\n\n"
             f"Not: Excel sayacı henüz harcanmadı. Havale gelince tek tıkla onayla:\n"
-            f"/onayla_{cmd_ref}\n"
+            f"/onayla_{cmd_ref}  (veya kısa: /onayla {short_pin})\n"
             f"İptal/Sil: /sil_{cmd_ref}"
         )
 
@@ -588,6 +630,7 @@ def create_store_router(tg_send_fn) -> APIRouter:
         if not upd:
             raise HTTPException(status_code=404, detail="Ödeme talebi bulunamadı.")
         cmd_ref = compact_ref(upd["order_code"])
+        short_pin = upd["order_code"].rsplit("-", 1)[-1]
         note_line = f"Müşteri Notu: {note}\n" if note else ""
         await tg_send_fn(
             f"ÖDEME BİLDİRİMİ GELDİ: {upd['order_code']}\n"
@@ -595,7 +638,7 @@ def create_store_router(tg_send_fn) -> APIRouter:
             f"Tutar: {format_tl(upd['grand_total'])}\n"
             f"{note_line}"
             f"Bankada ödemeyi görünce tek tıkla onayla (resmi kod otomatik üretilir):\n"
-            f"/onayla_{cmd_ref}"
+            f"/onayla_{cmd_ref}  (veya /onayla {short_pin})"
         )
         return {"ok": True, "ref_code": upd["order_code"]}
 
@@ -649,7 +692,7 @@ async def handle_tg_command(text: str, tg_send_fn) -> bool:
         iban_status = "Tanımlı" if bank["iban"] else "EKSİK (Railway Variables)"
         lines = [f"• {k}: son={v} -> sıradaki resmi sipariş: {k}{v + 1}" for k, v in c.items()]
         await tg_send_fn(
-            f"Sipariş Sayaçları (v4.3 | Mail: {mail_provider_name()} | IBAN: {iban_status}):\n"
+            f"Sipariş Sayaçları (v4.3.1 | Mail: {mail_provider_name()} | IBAN: {iban_status}):\n"
             + "\n".join(lines)
             + "\n\nExcel ile eşitlemek için:\n/sayac_ayarla ogttoka 605"
         )
@@ -707,7 +750,7 @@ async def handle_tg_command(text: str, tg_send_fn) -> bool:
             for i in items
         )
         st_title = STAGES.get(int(r["stage"]), STAGES[2])[0]
-        ref_extra = f" (Ref: {r['ref_code']})" if r.get("ref_code") and r["ref_code"] != r["order_code"] else ""
+        ref_extra = f" (Havale Ref: {r['ref_code']})" if r.get("ref_code") and r["ref_code"] != r["order_code"] else ""
         await tg_send_fn(
             f"KAYIT DETAYI: {r['order_code']}{ref_extra}\n"
             f"Müşteri: {r['customer_name']} ({r['customer_email']})\n"
@@ -723,7 +766,7 @@ async def handle_tg_command(text: str, tg_send_fn) -> bool:
     if t.startswith("/onayla"):
         code = t[7:].lstrip(" _").strip()
         if not code:
-            await tg_send_fn("Kullanım: /onayla REF-4829  veya  /onayla_REF4829")
+            await tg_send_fn("Kullanım: /onayla ogttoka509-3830  veya kısaca  /onayla 3830")
             return True
         upd, promoted, old_ref = db_approve_order(code)
         if not upd:
@@ -735,7 +778,8 @@ async def handle_tg_command(text: str, tg_send_fn) -> bool:
         if promoted:
             await tg_send_fn(
                 f"ÖDEME ONAYLANDI!\n"
-                f"Geçici Talep: {old_ref} -> Resmi Kod Üretildi: {upd['order_code']}\n"
+                f"Havale Açıklama Kodu: {old_ref}\n"
+                f"Üretilen Resmi Kod: {upd['order_code']}\n"
                 f"Aşama 2 (Sıraya Alındı) aktif edildi ve #takip açıldı.\n"
                 f"Resmi Kod E-postası: {mail_txt}"
             )
@@ -787,7 +831,7 @@ async def handle_tg_command(text: str, tg_send_fn) -> bool:
     if t.startswith("/sil"):
         code = t[4:].lstrip(" _").strip()
         if not code:
-            await tg_send_fn("Kullanım: /sil ogttoka602  veya  /sil_REF4829")
+            await tg_send_fn("Kullanım: /sil ogttoka602  veya  /sil 3830")
             return True
         deleted = db_delete_order(code)
         if not deleted:
