@@ -487,16 +487,18 @@ async def tg_poll_loop():
 
                     if text == "/start":
                         await tg_send(
-                            "OGT Asistan (v4.2 — IG Bot + Mağaza Sipariş Yönetimi) aktif.\n\n"
+                            "OGT Asistan (v4.3 — IG Bot + 2 Aşamalı Mağaza Yönetimi) aktif.\n\n"
                             "INSTAGRAM BOT:\n"
                             "• Normal mesaj yaz -> Bilgi notunu eğit\n"
                             "• /test [soru] · /test_sifirla · /not · /bekleyen · /devam_hepsi\n\n"
                             "MAĞAZA SİPARİŞ & TAKİP:\n"
-                            "• /siparisler -> Son siparişler\n"
-                            "• /siparis [kod] -> Sipariş & barkod detayı\n"
-                            "• /onayla [kod] -> Ödeme onayı (Aşama 2 + mail)\n"
+                            "• /talepler -> Ödeme bekleyen havale talepleri\n"
+                            "• /siparisler -> Onaylı siparişler\n"
+                            "• /siparis [kod] -> Kayıt & barkod detayı\n"
+                            "• /onayla [kod] -> Ödeme onayı + resmi kod üretimi + mail\n"
                             "• /asama [kod] [1-5] [not] -> Aşama güncelle + mail\n"
                             "• /kargo [kod] [takip_no] -> Kargo bilgisi + mail\n"
+                            "• /sil [kod] -> Test/iptal kaydını sil\n"
                             "• /sayac · /sayac_ayarla [onek] [no] · /mailtest [email]"
                         )
                     elif text == "/not":
@@ -540,6 +542,8 @@ async def tg_poll_loop():
                             handoff_until.pop(target, None)
                             waiting_owner_until.pop(target, None)
                             await tg_send(f"Yapay zeka tekrar açıldı: {target}")
+                    elif text.startswith("/"):
+                        await tg_send("Bilinmeyen komut — bilgi notuna eklenmedi. Komut listesi için /start yazabilirsin.")
                     else:
                         await update_kb_with_instruction(text)
                         await tg_send("Bilgi notu güncellendi. Kontrol için /not yazabilirsin.")
